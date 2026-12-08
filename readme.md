@@ -22,6 +22,7 @@ Windows 標準の PowerShell 5.1 以上だけで動作し、追加ソフトの�
 | 親pom・BOM によるバージョン管理 | 対応(Maven Central にあるもの) |
 | **推移的依存** | **非対応**(直接依存のみ) |
 | 社内リポジトリにしかない親pom・BOM | 非対応(`unresolved.csv` に出力) |
+| 子pomでの親pom側プロパティの上書き(`<log4j2.version>` など) | 管理バージョンには反映されない(親の値で判定するため、誤検知になることがある) |
 | バージョン範囲(`[1.0,2.0)` など) | 非対応(`unresolved.csv` に出力) |
 | CVSS v3.x | スコアを計算して出力 |
 | CVSS v4.0 | ベクタ文字列のみ出力(スコアは計算しない) |
@@ -39,7 +40,9 @@ Windows 標準の PowerShell 5.1 以上だけで動作し、追加ソフトの�
 | 脆弱性の詳細取得 | GET | `https://api.osv.dev/v1/vulns/{脆弱性ID}` |
 
 - ファイアウォールやプロキシで許可が必要なホストは `repo1.maven.org` と `api.osv.dev`(いずれも HTTPS/443)です。
-- 通信は TLS 1.2 を使用します。
+- 通信には Windows 標準の `curl.exe` を使います。PowerShell の `Invoke-WebRequest` / `Invoke-RestMethod` は使用しません。
+- 証明書は Windows の証明書ストアで検証されます(curl.exe は schannel を使用)。
+- 一時的な失敗(HTTP 5xx など)は、自動的に最大3回リトライします。
 
 ### 外部に送信される情報
 
@@ -53,13 +56,13 @@ Windows 標準の PowerShell 5.1 以上だけで動作し、追加ソフトの�
 
 ### 前提
 
-- Windows 10/11 標準の PowerShell 5.1 以上
+- Windows 10(1803 以降)/ 11 標準の PowerShell 5.1 以上と `curl.exe`(`C:\Windows\System32\curl.exe`)
 - インターネットに接続でき、上記2ホストへアクセスできる環境
 - API キーやアカウントは不要
 
 ### 手順
 
-1. `check-pom.ps1` と `pom.xml` を同じフォルダに置く(スクリプトは UTF-8 BOM 付きで保存)
+1. `check-pom.ps1` と `pom.xml` を同じフォルダに置く(スクリプトは ASCII のみなので、保存時の文字コードは問わない)
 2. コマンドプロンプトまたは PowerShell で、そのフォルダに移動する
 3. 次のコマンドを実行する
 
@@ -72,16 +75,29 @@ powershell -ExecutionPolicy Bypass -File .\check-pom.ps1 -PomPath .\pom.xml
 | 名前 | 既定値 | 説明 |
 |---|---|---|
 | `-PomPath` | `.\pom.xml` | pom.xml のパス。フォルダを指定すると、配下を再帰的に探索してすべての `pom.xml` を処理する |
+| `-Proxy` | (なし) | プロキシのURL。例: `http://proxy.example.local:8080` |
+| `-ProxyAuth` | オフ | プロキシ認証を、ログイン中の Windows アカウントで行う(Negotiate 認証) |
+| `-SslNoRevoke` | オフ | 証明書失効確認を省略する。失効確認サーバーに届かない環境でエラーになる場合に使う |
 
 マルチモジュールの場合は、全モジュールの pom.xml を置いたフォルダを `-PomPath` に指定してください。
 
 ### プロキシ環境
 
-認証付きプロキシの場合は、スクリプト冒頭のコメントアウトされた次の行を有効にしてください。
+`curl.exe` は Windows のシステムプロキシ設定(IEの設定)を自動では使いません。プロキシ経由で接続する場合は、次のいずれかで指定してください。
 
-```powershell
-[System.Net.WebRequest]::DefaultWebProxy.Credentials = [System.Net.CredentialCache]::DefaultCredentials
+```bat
+:: 方法1: パラメータで指定
+powershell -ExecutionPolicy Bypass -File .\check-pom.ps1 -Proxy http://proxy.example.local:8080
+
+:: 方法2: プロキシ認証(Windows ログオンのアカウント)が必要な場合
+powershell -ExecutionPolicy Bypass -File .\check-pom.ps1 -Proxy http://proxy.example.local:8080 -ProxyAuth
+
+:: 方法3: 環境変数で指定(curl.exe が自動的に読み取る)
+set HTTPS_PROXY=http://proxy.example.local:8080
+powershell -ExecutionPolicy Bypass -File .\check-pom.ps1
 ```
+
+プロキシのアドレスは、ブラウザのプロキシ設定(`設定 > ネットワークとインターネット > プロキシ`)で確認できます。社内の証明書検査(TLSインスペクション)でエラーになる場合は、`-SslNoRevoke` も試してください。
 
 ### 実行中の表示
 
@@ -151,10 +167,14 @@ CVSSスコアの高い順に並びます。スコアが無いものは末尾で�
 | 症状 | 原因と対処 |
 |---|---|
 | 実行ポリシーのエラーで止まる | `-ExecutionPolicy Bypass` を付けて実行する |
-| `POM fetch failed: ...` の警告 | Maven Central に届いていない、またはその座標が Central に存在しない。プロキシ設定とURLの許可を確認する |
+| `POM fetch failed (HTTP ...)` の警告 | Maven Central に届いていない、またはその座標が Central に存在しない。プロキシ設定とURLの許可を確認する |
 | `Resolved: 0` になる | pom.xml のパスが違う、またはバージョンがすべて未解決。`unresolved.csv` を確認する |
-| 日本語が文字化けする(スクリプト) | スクリプトを UTF-8 BOM 付きで保存し直す |
-| 通信エラー(TLS/SSL) | 社内プロキシの証明書を確認する。スクリプトは TLS 1.2 を指定している |
+| `curl.exe was not found` で止まる | Windows 10 1803 より古い環境。Windows 10 1803 以降 / 11 で実行する |
+| `curl.exe failed (exit code 5 / 7)` | プロキシに接続できない(5: プロキシ名解決失敗、7: 接続失敗)。`-Proxy` を指定する |
+| `curl.exe failed (exit code 35 / 60)` | TLS/証明書のエラー。社内のTLSインスペクションが原因の場合は、社内ルート証明書が Windows に登録されているか確認する |
+| `curl.exe failed (exit code 35)` で失効確認のメッセージ | `-SslNoRevoke` を付けて実行する |
+| `curl.exe failed (exit code 28)` | タイムアウト。回線やプロキシを確認し、再実行する |
+| `OSV API error (HTTP ...)` | OSV 側のエラー。時間をおいて再実行する |
 | 実行に時間がかかる | 初回は親pom・BOM の取得に数十秒かかることがある |
 
 ## 同梱ファイル

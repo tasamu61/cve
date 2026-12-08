@@ -1,16 +1,66 @@
-param([string]$PomPath = '.\pom.xml')   # ファイル、またはフォルダ(再帰的に pom.xml を探す)
+# check-pom.ps1
+# Lists the direct dependencies of pom.xml and looks up known vulnerabilities (OSV).
+# All network access uses curl.exe (no Invoke-WebRequest / Invoke-RestMethod).
+# This file is ASCII only, so the file encoding does not matter.
+param(
+    [string]$PomPath = '.\pom.xml',   # a pom.xml file, or a folder (searched recursively)
+    [string]$Proxy = '',              # e.g. http://proxy.example.local:8080
+    [switch]$ProxyAuth,               # authenticate to the proxy with the current Windows account
+    [switch]$SslNoRevoke              # skip the certificate revocation check (restricted networks)
+)
 $ErrorActionPreference = 'Stop'
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-# プロキシ認証が必要な環境では次の行を有効化
-# [System.Net.WebRequest]::DefaultWebProxy.Credentials = [System.Net.CredentialCache]::DefaultCredentials
 
-$osv     = 'https://api.osv.dev/v1'
-$central = 'https://repo1.maven.org/maven2'
+if (-not (Get-Command curl.exe -ErrorAction SilentlyContinue)) {
+    throw 'curl.exe was not found. It is bundled with Windows 10 (1803 or later) and Windows 11.'
+}
+
+$osv      = 'https://api.osv.dev/v1'
+$central  = 'https://repo1.maven.org/maven2'
 $pomCache = @{}
 
+# ---------- curl.exe wrapper ----------
+# Returns @{ Code = HTTP status; Text = response body (UTF-8) }.
+# The body is written to a temp file and read back as UTF-8, so non-ASCII text is not garbled.
+function Get-CurlResponse([string]$Url, [string]$JsonBody = '') {
+    $out = [IO.Path]::GetTempFileName()
+    $in  = $null
+    try {
+        $a = @('--silent', '--show-error', '--location',
+               '--retry', '3', '--retry-delay', '2',
+               '--connect-timeout', '20', '--max-time', '120',
+               '--output', $out, '--write-out', '%{http_code}')
+        if ($Proxy)       { $a += @('--proxy', $Proxy) }
+        if ($ProxyAuth)   { $a += @('--proxy-negotiate', '--proxy-user', ':') }
+        if ($SslNoRevoke) { $a += '--ssl-no-revoke' }
+        if ($JsonBody) {
+            $in = [IO.Path]::GetTempFileName()
+            [IO.File]::WriteAllText($in, $JsonBody, (New-Object Text.UTF8Encoding($false)))
+            $a += @('--header', 'Content-Type: application/json', '--data-binary', "@$in")
+        }
+        $a += $Url
+        $code = & curl.exe @a
+        if ($LASTEXITCODE -ne 0) { throw "curl.exe failed (exit code $LASTEXITCODE): $Url" }
+        $text = [IO.File]::ReadAllText($out, [Text.Encoding]::UTF8)
+        return [pscustomobject]@{ Code = [int]("$code".Trim()); Text = $text }
+    } finally {
+        Remove-Item $out -ErrorAction SilentlyContinue
+        if ($in) { Remove-Item $in -ErrorAction SilentlyContinue }
+    }
+}
+
+# GET (no body) or POST (with body) to the OSV API; returns the parsed JSON.
+function Get-OsvJson([string]$Path, $Body = $null) {
+    $json = ''
+    if ($Body) { $json = $Body | ConvertTo-Json -Depth 6 -Compress }
+    $r = Get-CurlResponse "$osv/$Path" $json
+    if ($r.Code -ne 200) { throw "OSV API error (HTTP $($r.Code)): $Path" }
+    return ($r.Text | ConvertFrom-Json)
+}
+
+# ---------- POM helpers ----------
 function ConvertTo-PomXml([string]$text) {
     $text = $text.TrimStart([char]0xFEFF)
-    $text = [regex]::Replace($text, '\sxmlns="[^"]*"', '')   # 既定の名前空間を除去
+    $text = [regex]::Replace($text, '\sxmlns="[^"]*"', '')   # drop the default namespace
     return [xml]$text
 }
 
@@ -18,13 +68,13 @@ function Get-RemotePom($g, $a, $v) {
     $key = "${g}:${a}:${v}"
     if ($pomCache.ContainsKey($key)) { return $pomCache[$key] }
     $url = "$central/$($g.Replace('.','/'))/$a/$v/$a-$v.pom"
+    $x = $null
     try {
-        $r = Invoke-WebRequest -Uri $url -UseBasicParsing
-        $txt = [Text.Encoding]::UTF8.GetString($r.RawContentStream.ToArray())
-        $x = ConvertTo-PomXml $txt
+        $r = Get-CurlResponse $url
+        if ($r.Code -eq 200) { $x = ConvertTo-PomXml $r.Text }
+        else { Write-Warning "POM fetch failed (HTTP $($r.Code)): $key" }
     } catch {
-        Write-Warning "POM fetch failed: $key"
-        $x = $null
+        Write-Warning "POM fetch failed: $key ($($_.Exception.Message))"
     }
     $pomCache[$key] = $x
     return $x
@@ -42,7 +92,7 @@ function Expand-Props([string]$s, $props) {
     return $s
 }
 
-# pom を解析して、プロパティとバージョン管理表(親・BOM込み)を返す
+# Parses a pom and returns its properties and managed versions (parent and imported BOMs included).
 function Resolve-Pom($xml, [string]$dir, [int]$depth = 0) {
     $props = @{}; $managed = @{}
     $p = $xml.project
@@ -60,7 +110,7 @@ function Resolve-Pom($xml, [string]$dir, [int]$depth = 0) {
         }
     }
 
-    # 親pom(ローカルの ../pom.xml を優先、なければ Maven Central)
+    # Parent pom: prefer the local ..\pom.xml, otherwise fetch from Maven Central
     $parentRes = $null
     if ($p.parent) {
         $px = $null; $pdir = $dir
@@ -80,7 +130,7 @@ function Resolve-Pom($xml, [string]$dir, [int]$depth = 0) {
         }
     }
 
-    # 自pomの dependencyManagement(import の BOM も展開)
+    # dependencyManagement of this pom (BOMs with scope=import are expanded)
     $dm = $p.dependencyManagement.dependencies.dependency
     foreach ($d in @($dm)) {
         if (-not $d) { continue }
@@ -108,7 +158,27 @@ function Resolve-Pom($xml, [string]$dir, [int]$depth = 0) {
     return @{ Props = $props; Managed = $managed }
 }
 
-# ---------- 1) pom.xml から直接依存を列挙 ----------
+# ---------- CVSS v3.x base score ----------
+function Get-Cvss3([string]$vec) {
+    $m = @{}
+    $vec.Split('/') | Select-Object -Skip 1 | ForEach-Object { $k, $x = $_.Split(':'); $m[$k] = $x }
+    $AV = @{N=0.85;A=0.62;L=0.55;P=0.2}[$m['AV']]
+    $AC = @{L=0.77;H=0.44}[$m['AC']]
+    $UI = @{N=0.85;R=0.62}[$m['UI']]
+    if ($m['S'] -eq 'U') { $PR = @{N=0.85;L=0.62;H=0.27}[$m['PR']] }
+    else                 { $PR = @{N=0.85;L=0.68;H=0.5}[$m['PR']] }
+    $cia = @{H=0.56;L=0.22;N=0}
+    $iss = 1 - (1-$cia[$m['C']]) * (1-$cia[$m['I']]) * (1-$cia[$m['A']])
+    if ($m['S'] -eq 'U') { $imp = 6.42 * $iss }
+    else { $imp = 7.52 * ($iss - 0.029) - 3.25 * [Math]::Pow($iss - 0.02, 15) }
+    if ($imp -le 0) { return 0 }
+    $expl = 8.22 * $AV * $AC * $PR * $UI
+    if ($m['S'] -eq 'U') { $raw = [Math]::Min($imp + $expl, 10) }
+    else                 { $raw = [Math]::Min(1.08 * ($imp + $expl), 10) }
+    return [Math]::Ceiling([Math]::Round($raw * 10, 5)) / 10
+}
+
+# ---------- 1) Collect direct dependencies from pom.xml ----------
 $files = if (Test-Path $PomPath -PathType Container) {
     Get-ChildItem $PomPath -Recurse -Filter pom.xml
 } else { Get-Item $PomPath }
@@ -129,39 +199,18 @@ foreach ($f in $files) {
         if (-not $v -or $v -match '\$\{|[\[\(,]') { $unresolved += $o } else { $deps += $o }
     }
 }
-$deps = $deps | Sort-Object G, A, V -Unique
+$deps = @($deps | Sort-Object G, A, V -Unique)
 Write-Host "Resolved: $($deps.Count)  Unresolved: $($unresolved.Count)"
 if ($unresolved) { $unresolved | Export-Csv .\unresolved.csv -NoTypeInformation -Encoding UTF8 }
 
-# ---------- 2) CVSS v3 計算 ----------
-function Get-Cvss3([string]$vec) {
-    $m = @{}
-    $vec.Split('/') | Select-Object -Skip 1 | ForEach-Object { $k, $x = $_.Split(':'); $m[$k] = $x }
-    $AV = @{N=0.85;A=0.62;L=0.55;P=0.2}[$m['AV']]
-    $AC = @{L=0.77;H=0.44}[$m['AC']]
-    $UI = @{N=0.85;R=0.62}[$m['UI']]
-    if ($m['S'] -eq 'U') { $PR = @{N=0.85;L=0.62;H=0.27}[$m['PR']] }
-    else                 { $PR = @{N=0.85;L=0.68;H=0.5}[$m['PR']] }
-    $cia = @{H=0.56;L=0.22;N=0}
-    $iss = 1 - (1-$cia[$m['C']]) * (1-$cia[$m['I']]) * (1-$cia[$m['A']])
-    if ($m['S'] -eq 'U') { $imp = 6.42 * $iss }
-    else { $imp = 7.52 * ($iss - 0.029) - 3.25 * [Math]::Pow($iss - 0.02, 15) }
-    if ($imp -le 0) { return 0 }
-    $expl = 8.22 * $AV * $AC * $PR * $UI
-    if ($m['S'] -eq 'U') { $raw = [Math]::Min($imp + $expl, 10) }
-    else                 { $raw = [Math]::Min(1.08 * ($imp + $expl), 10) }
-    return [Math]::Ceiling([Math]::Round($raw * 10, 5)) / 10
-}
-
-# ---------- 3) OSV に一括照会 ----------
+# ---------- 2) Batch query to OSV ----------
 $hits = @()
 for ($i = 0; $i -lt $deps.Count; $i += 500) {
     $chunk = @($deps[$i..([Math]::Min($i + 499, $deps.Count - 1))])
     $queries = @($chunk | ForEach-Object {
         @{ package = @{ purl = "pkg:maven/$($_.G)/$($_.A)@$($_.V)" } }
     })
-    $body = @{ queries = $queries } | ConvertTo-Json -Depth 6
-    $r = Invoke-RestMethod -Method Post -Uri "$osv/querybatch" -ContentType 'application/json' -Body $body
+    $r = Get-OsvJson 'querybatch' @{ queries = $queries }
     for ($j = 0; $j -lt $chunk.Count; $j++) {
         foreach ($v in @($r.results[$j].vulns)) {
             if ($v) { $hits += [pscustomobject]@{ Dep = $chunk[$j]; Id = $v.id } }
@@ -170,11 +219,11 @@ for ($i = 0; $i -lt $deps.Count; $i += 500) {
 }
 Write-Host "Vulnerability hits: $($hits.Count)"
 
-# ---------- 4) 詳細取得 -> CSV ----------
+# ---------- 3) Fetch details and write CSV ----------
 $cache = @{}
 $rows = foreach ($h in $hits) {
     if (-not $cache.ContainsKey($h.Id)) {
-        $cache[$h.Id] = Invoke-RestMethod -Uri "$osv/vulns/$($h.Id)"
+        $cache[$h.Id] = Get-OsvJson "vulns/$($h.Id)"
         Start-Sleep -Milliseconds 100
     }
     $v = $cache[$h.Id]
