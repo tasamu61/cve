@@ -1,5 +1,6 @@
 # check-pom.ps1
 # Lists the direct dependencies of pom.xml and looks up known vulnerabilities (OSV).
+# Outputs: vulns.csv (findings), checked.csv (coverage of every dependency), unresolved.csv.
 # All network access uses curl.exe (no Invoke-WebRequest / Invoke-RestMethod).
 # This file is ASCII only, so the file encoding does not matter.
 param(
@@ -158,6 +159,19 @@ function Resolve-Pom($xml, [string]$dir, [int]$depth = 0) {
     return @{ Props = $props; Managed = $managed }
 }
 
+# Returns "group:artifact:version" if the dependency's own pom declares a relocation, else ''.
+function Get-Relocation($g, $a, $v) {
+    $px = Get-RemotePom $g $a $v
+    if (-not $px) { return '' }
+    $rel = $px.SelectSingleNode('//distributionManagement/relocation')
+    if (-not $rel) { return '' }
+    $rg = $g; $ra = $a; $rv = $v
+    $n = $rel.SelectSingleNode('groupId');    if ($n) { $rg = $n.InnerText.Trim() }
+    $n = $rel.SelectSingleNode('artifactId'); if ($n) { $ra = $n.InnerText.Trim() }
+    $n = $rel.SelectSingleNode('version');    if ($n) { $rv = $n.InnerText.Trim() }
+    return "${rg}:${ra}:${rv}"
+}
+
 # ---------- CVSS v3.x base score ----------
 function Get-Cvss3([string]$vec) {
     $m = @{}
@@ -248,6 +262,126 @@ $rows = foreach ($h in $hits) {
     }
 }
 
-$rows | Sort-Object @{ Expression = { if ("$($_.CVSS_score)" -ne '') { [double]$_.CVSS_score } else { -1 } } } -Descending |
-    Export-Csv .\vulns.csv -NoTypeInformation -Encoding UTF8
-Write-Host "Wrote vulns.csv"
+if ($rows) {
+    $rows | Sort-Object @{ Expression = { if ("$($_.CVSS_score)" -ne '') { [double]$_.CVSS_score } else { -1 } } } -Descending |
+        Export-Csv .\vulns.csv -NoTypeInformation -Encoding UTF8
+    Write-Host "Wrote vulns.csv"
+} else {
+    Write-Host "No known vulnerabilities found. vulns.csv was not written (a file from an earlier run may still exist)."
+}
+
+# ---------- 4) Coverage check -> checked.csv ----------
+# For every dependency: is it in Maven Central, does OSV have ANY advisory history for the
+# package (all versions), is the artifact relocated, and what is the latest release.
+#   A = not in Maven Central (outside OSV's Maven coverage)
+#   B = in Central and OSV has advisories for some version (package is tracked)
+#   C = in Central but OSV has no advisory for any version (clean, or simply not tracked)
+#   U = version could not be resolved (NOT checked)
+#   ? = lookup failed
+Write-Host "Checking coverage ..."
+
+$hitCount = @{}
+foreach ($h in $hits) {
+    $k = "$($h.Dep.G):$($h.Dep.A):$($h.Dep.V)"
+    $hitCount[$k] = 1 + [int]$hitCount[$k]
+}
+
+$gaList = @($deps | ForEach-Object { "$($_.G):$($_.A)" } | Sort-Object -Unique)
+
+# 4-1) OSV: all-version history per package (purl without version)
+$history = @{}
+for ($i = 0; $i -lt $gaList.Count; $i += 500) {
+    $chunk = @($gaList[$i..([Math]::Min($i + 499, $gaList.Count - 1))])
+    $queries = @($chunk | ForEach-Object {
+        $pg, $pa = $_.Split(':')
+        @{ package = @{ purl = "pkg:maven/$pg/$pa" } }
+    })
+    $r = Get-OsvJson 'querybatch' @{ queries = $queries }
+    for ($j = 0; $j -lt $chunk.Count; $j++) {
+        $res = $r.results[$j]
+        $n = @($res.vulns | Where-Object { $_ }).Count
+        $history[$chunk[$j]] = [pscustomobject]@{ N = $n; More = [bool]$res.next_page_token }
+    }
+}
+
+# 4-2) Maven Central: maven-metadata.xml per package
+$meta = @{}
+foreach ($ga in $gaList) {
+    $pg, $pa = $ga.Split(':')
+    $info = [pscustomobject]@{ InCentral = ''; Versions = @(); Latest = ''; Updated = '' }
+    try {
+        $r = Get-CurlResponse "$central/$($pg.Replace('.','/'))/$pa/maven-metadata.xml"
+        if ($r.Code -eq 200) {
+            $mx = [xml]($r.Text.TrimStart([char]0xFEFF))
+            $info.InCentral = 'yes'
+            $info.Versions = @($mx.SelectNodes('//versions/version') | ForEach-Object { $_.InnerText.Trim() })
+            $ln = $mx.SelectSingleNode('//versioning/release')
+            if (-not $ln) { $ln = $mx.SelectSingleNode('//versioning/latest') }
+            if ($ln) { $info.Latest = $ln.InnerText.Trim() }
+            $un = $mx.SelectSingleNode('//versioning/lastUpdated')
+            if ($un -and $un.InnerText.Trim().Length -ge 8) {
+                $t = $un.InnerText.Trim()
+                $info.Updated = $t.Substring(0,4) + '-' + $t.Substring(4,2) + '-' + $t.Substring(6,2)
+            }
+        } elseif ($r.Code -eq 404) {
+            $info.InCentral = 'no'
+        } else {
+            $info.InCentral = "error(HTTP $($r.Code))"
+        }
+    } catch {
+        $info.InCentral = 'error'
+    }
+    $meta[$ga] = $info
+}
+
+# 4-3) Build rows
+$checked = @(foreach ($d in $deps) {
+    $ga = "$($d.G):$($d.A)"
+    $m  = $meta[$ga]
+    $hs = $history[$ga]
+    $verIn = ''; $reloc = ''; $note = @()
+
+    if ($m.InCentral -eq 'yes') {
+        $verIn = if ($m.Versions -contains $d.V) { 'yes' } else { 'no' }
+        if ($verIn -eq 'no') { $note += 'this version is not in Central' }
+        else {
+            $reloc = Get-Relocation $d.G $d.A $d.V
+            if ($reloc) { $note += 'RELOCATED: also check the new coordinates' }
+        }
+    }
+
+    if     ($m.InCentral -eq 'yes') { $cls = if ($hs.N -gt 0) { 'B:tracked' } else { 'C:no-advisory-history' } }
+    elseif ($m.InCentral -eq 'no')  { $cls = 'A:not-in-central' }
+    else                            { $cls = '?:lookup-failed'; $note += 'could not look up Maven Central' }
+
+    $histText = "$($hs.N)"; if ($hs.More) { $histText += '+' }
+
+    [pscustomobject]@{
+        groupId = $d.G; artifactId = $d.A; version = $d.V; scope = $d.Scope
+        class = $cls
+        in_central = $m.InCentral
+        version_in_central = $verIn
+        osv_advisories_all_versions = $histText
+        osv_hits_this_version = [int]$hitCount["${ga}:$($d.V)"]
+        relocated_to = $reloc
+        latest_release = $m.Latest
+        metadata_last_updated = $m.Updated
+        note = $note -join '; '
+    }
+})
+
+$checked += @(foreach ($u in @($unresolved | Sort-Object G, A, V -Unique)) {
+    [pscustomobject]@{
+        groupId = $u.G; artifactId = $u.A; version = [string]$u.V; scope = $u.Scope
+        class = 'U:version-unresolved'
+        in_central = ''; version_in_central = ''
+        osv_advisories_all_versions = ''; osv_hits_this_version = ''
+        relocated_to = ''; latest_release = ''; metadata_last_updated = ''
+        note = 'version could not be resolved; NOT checked (see unresolved.csv)'
+    }
+})
+
+$checked | Sort-Object class, groupId, artifactId | Export-Csv .\checked.csv -NoTypeInformation -Encoding UTF8
+$checked | Group-Object { $_.class.Substring(0,1) } | Sort-Object Name |
+    ForEach-Object { Write-Host "  class $($_.Name): $($_.Count)" }
+Write-Host "Wrote checked.csv"

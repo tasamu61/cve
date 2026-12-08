@@ -12,6 +12,7 @@ Windows 標準の PowerShell 5.1 以上だけで動作し、追加ソフトの�
    - 親pom・BOM(`import` スコープ)を Maven Central から取得して展開
 3. 解決した「groupId:artifactId:version」を OSV(Open Source Vulnerabilities)に一括照会する
 4. ヒットした脆弱性の詳細を取得し、CVE ID・CVSS・修正バージョンなどを CSV に出力する
+5. 全依存について、Maven Central 上の存在、OSV での登録実績、移転(relocation)、最新版を調べ、「ヒットなし」の意味を判別できる `checked.csv` を出力する
 
 ### 対象範囲と制限
 
@@ -35,8 +36,9 @@ Windows 標準の PowerShell 5.1 以上だけで動作し、追加ソフトの�
 
 | 用途 | メソッド | URL |
 |---|---|---|
-| 親pom・BOM の取得 | GET | `https://repo1.maven.org/maven2/{groupId をスラッシュ区切り}/{artifactId}/{version}/{artifactId}-{version}.pom` |
-| 脆弱性の一括照会 | POST | `https://api.osv.dev/v1/querybatch` |
+| 親pom・BOM、および各依存の pom の取得 | GET | `https://repo1.maven.org/maven2/{groupId をスラッシュ区切り}/{artifactId}/{version}/{artifactId}-{version}.pom` |
+| Maven Central 上の存在・最新版の確認 | GET | `https://repo1.maven.org/maven2/{groupId をスラッシュ区切り}/{artifactId}/maven-metadata.xml` |
+| 脆弱性の一括照会(バージョン指定あり・なしの2回) | POST | `https://api.osv.dev/v1/querybatch` |
 | 脆弱性の詳細取得 | GET | `https://api.osv.dev/v1/vulns/{脆弱性ID}` |
 
 - ファイアウォールやプロキシで許可が必要なホストは `repo1.maven.org` と `api.osv.dev`(いずれも HTTPS/443)です。
@@ -46,9 +48,9 @@ Windows 標準の PowerShell 5.1 以上だけで動作し、追加ソフトの�
 
 ### 外部に送信される情報
 
-- OSV へ送るのは、Maven 座標を purl 形式にした文字列だけです。
+- OSV へ送るのは、Maven 座標を purl 形式にした文字列だけです(バージョン付きと、バージョンなしの2通り)。
   例: `pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1`
-- Maven Central へは、親pom・BOM の座標に対応するURLを取得しにいくだけです。
+- Maven Central へは、親pom・BOM・各依存の pom と、`maven-metadata.xml` を取得しにいくだけです。
 - pom.xml の内容そのもの、ソースコード、ファイルパスは送信されません。
 - 社内ルールで「利用ライブラリ名の外部送信」が制限されている場合は、事前に確認してください。
 
@@ -105,6 +107,12 @@ powershell -ExecutionPolicy Bypass -File .\check-pom.ps1
 Resolved: 7  Unresolved: 1      ← 解決できた依存数 / できなかった依存数
 Vulnerability hits: 25          ← 脆弱性の該当件数(依存 × 脆弱性)
 Wrote vulns.csv
+Checking coverage ...
+  class A: 0                    ← 区分ごとの依存数(区分の意味は checked.csv の節を参照)
+  class B: 6
+  class C: 1
+  class U: 1
+Wrote checked.csv
 ```
 
 ## 出力内容
@@ -151,6 +159,37 @@ CVSSスコアの高い順に並びます。スコアが無いものは末尾で�
 - バージョン範囲で指定されている
 - プロパティの定義が見つからない
 
+### checked.csv(調査範囲の確認表)
+
+**調べたすべての依存**を1行ずつ出力します。`vulns.csv` に出ない「ヒットなし」の依存が、本当に問題なしに近いのか、そもそも調べられていないのかを区別するための表です。`unresolved.csv` の依存も `U` として含まれます。
+
+| 列名 | 内容 |
+|---|---|
+| groupId / artifactId / version / scope | 依存の座標 |
+| class | 区分(下表) |
+| in_central | Maven Central にあるか(`yes` / `no` / `error`) |
+| version_in_central | そのバージョンが Central に存在するか(`yes` / `no`) |
+| osv_advisories_all_versions | OSV に登録されている、そのライブラリの**全バージョン**の脆弱性件数。上限で打ち切られた場合は `100+` のように `+` が付く |
+| osv_hits_this_version | そのバージョンにヒットした件数(`vulns.csv` の行数と一致) |
+| relocated_to | pom に移転(relocation)の宣言がある場合の新座標 |
+| latest_release | Central 上の最新リリース |
+| metadata_last_updated | Central のメタデータの最終更新日(おおむね最後にリリースされた日) |
+| note | 補足(移転あり、Central に無いバージョン、など) |
+
+#### 区分(class)の見方
+
+| class | 意味 | 解釈 |
+|---|---|---|
+| `A:not-in-central` | Maven Central に無い | OSV の対象外。ベンダーの公開情報など別の手段で確認する |
+| `B:tracked` | Central にあり、OSV に脆弱性の登録実績がある | 対象バージョンでヒットなしなら、既知の範囲では問題なし |
+| `C:no-advisory-history` | Central にあるが、OSV にどのバージョンの登録も無い | 問題が無いのか、追跡されていないのか判別できない。`latest_release` と `metadata_last_updated` で更新状況を見て優先度を判断する |
+| `U:version-unresolved` | バージョンが解決できず、調査していない | `unresolved.csv` を見て、手作業でバージョンを補う |
+| `?:lookup-failed` | Maven Central への問い合わせに失敗した | 再実行する |
+
+`note` に `RELOCATED` と出た依存は、移転先の座標でも脆弱性が登録されている可能性があります。`relocated_to` の座標で調べ直してください。
+
+「ヒットなし」はあくまで「OSV に登録されている既知の脆弱性が見つからなかった」という意味です。未発見の脆弱性や、DB に反映されていないものは検出できません。
+
 ### 文字コード
 
 `Export-Csv -Encoding UTF8` で出力しています。Windows PowerShell 5.1 では BOM 付き UTF-8 になり、Excel でそのまま開けます。PowerShell 7 では BOM なしになるため、Excel で文字化けする場合は BOM 付きで保存し直してください。
@@ -161,6 +200,7 @@ CVSSスコアの高い順に並びます。スコアが無いものは末尾で�
 - **優先度は CVSS だけで決めない**ほうが安全です。実際に悪用されているか(CISA KEV)や悪用される確率(EPSS)も併せて確認してください。
 - 該当バージョンに脆弱性が存在しても、そのコードパスを実際に使っているとは限りません。`fixed_in` を参考に、アップグレード可否を判断してください。
 - 脆弱性データは日々更新されるため、結果は実行時点のものです。定期的に再実行してください。
+- **`vulns.csv` に出ない依存は「安全」とは限りません。** `checked.csv` の `class` を見て、`A`(Central に無い)・`C`(登録実績なし)・`U`(未調査)は別の手段で確認してください。
 
 ## トラブルシューティング
 
@@ -175,7 +215,7 @@ CVSSスコアの高い順に並びます。スコアが無いものは末尾で�
 | `curl.exe failed (exit code 35)` で失効確認のメッセージ | `-SslNoRevoke` を付けて実行する |
 | `curl.exe failed (exit code 28)` | タイムアウト。回線やプロキシを確認し、再実行する |
 | `OSV API error (HTTP ...)` | OSV 側のエラー。時間をおいて再実行する |
-| 実行に時間がかかる | 初回は親pom・BOM の取得に数十秒かかることがある |
+| 実行に時間がかかる | 親pom・BOM の取得に数十秒、`checked.csv` 用の依存ごとの照会(依存が多い場合)に数分かかることがある |
 
 ## 同梱ファイル
 
