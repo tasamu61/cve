@@ -244,11 +244,16 @@ $rows = foreach ($h in $hits) {
     $name = "$($h.Dep.G):$($h.Dep.A)"
     $cve = ((@($v.id) + @($v.aliases)) | Where-Object { $_ -like 'CVE-*' }) -join ','
 
-    $ver = ''; $score = ''; $vector = ''
+    # An advisory can carry both CVSS v3.x and v4.0; keep both.
+    $v3ver = ''; $v3score = ''; $v3vec = ''; $v4vec = ''
     $s3 = @($v.severity) | Where-Object { $_.type -eq 'CVSS_V3' } | Select-Object -First 1
     $s4 = @($v.severity) | Where-Object { $_.type -eq 'CVSS_V4' } | Select-Object -First 1
-    if ($s3)     { $ver = '3.x'; $vector = $s3.score; $score = Get-Cvss3 $s3.score }
-    elseif ($s4) { $ver = '4.0'; $vector = $s4.score }
+    if ($s3) {
+        $v3vec = $s3.score
+        if ($v3vec -match '^CVSS:(3\.[01])/') { $v3ver = $Matches[1] }
+        try { $v3score = Get-Cvss3 $v3vec } catch { $v3score = '' }
+    }
+    if ($s4) { $v4vec = $s4.score }
 
     $fixed = @($v.affected | Where-Object { $_.package.name -eq $name } |
         ForEach-Object { $_.ranges } | ForEach-Object { $_.events } |
@@ -256,14 +261,15 @@ $rows = foreach ($h in $hits) {
 
     [pscustomobject]@{
         groupId = $h.Dep.G; artifactId = $h.Dep.A; version = $h.Dep.V; scope = $h.Dep.Scope
-        ID = $h.Id; CVE = $cve; CVSS_ver = $ver; CVSS_score = $score; CVSS_vector = $vector
+        ID = $h.Id; CVE = $cve
+        CVSS3_ver = $v3ver; CVSS3_score = $v3score; CVSS3_vector = $v3vec; CVSS4_vector = $v4vec
         GHSA_severity = $v.database_specific.severity
         fixed_in = $fixed -join ','; summary = $v.summary
     }
 }
 
 if ($rows) {
-    $rows | Sort-Object @{ Expression = { if ("$($_.CVSS_score)" -ne '') { [double]$_.CVSS_score } else { -1 } } } -Descending |
+    $rows | Sort-Object @{ Expression = { if ("$($_.CVSS3_score)" -ne '') { [double]$_.CVSS3_score } else { -1 } } } -Descending |
         Export-Csv .\vulns.csv -NoTypeInformation -Encoding UTF8
     Write-Host "Wrote vulns.csv"
 } else {

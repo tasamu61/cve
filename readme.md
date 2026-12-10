@@ -131,15 +131,17 @@ CVSSスコアの高い順に並びます。スコアが無いものは末尾で�
 | scope | Maven のスコープ(compile / test など。未指定は空) |
 | ID | OSV 上の脆弱性ID(GHSA-xxxx や CVE-xxxx) |
 | CVE | 対応する CVE ID(複数ある場合はカンマ区切り) |
-| CVSS_ver | `3.x` / `4.0` / 空(情報なし) |
-| CVSS_score | CVSS v3 のベーススコア(v4 のみの場合は空) |
-| CVSS_vector | CVSS のベクタ文字列 |
+| CVSS3_ver | CVSS v3 のバージョン(`3.0` / `3.1`)。v3 が無ければ空 |
+| CVSS3_score | CVSS v3 のベーススコア(ベクタからスクリプトが計算)。v3 が無ければ空 |
+| CVSS3_vector | CVSS v3 のベクタ文字列 |
+| CVSS4_vector | CVSS v4.0 のベクタ文字列(スコアは計算しない)。v4 が無ければ空 |
 | GHSA_severity | GitHub Advisory の重大度(LOW / MODERATE / HIGH / CRITICAL) |
 | fixed_in | 修正済みバージョン(複数ある場合はカンマ区切り) |
 | summary | 脆弱性の概要(英語) |
 
 - 同じ脆弱性が複数の依存にヒットした場合は、依存ごとに1行ずつ出力されます。
-- `CVSS_score` が空の行は、`GHSA_severity` で重大度を判断してください。
+- 同じ脆弱性に CVSS v3 と v4 が両方付いている場合は、両方の列に出力されます。並び順は `CVSS3_score` の降順です。
+- `CVSS3_score` が空の行(v4 のみ、またはスコア情報なし)は、`CVSS4_vector` や `GHSA_severity` で重大度を判断してください。v4 のスコアが必要なら、ベクタを FIRST の CVSS v4.0 計算機に貼ると算出できます。
 
 ### unresolved.csv(バージョン未解決の依存)
 
